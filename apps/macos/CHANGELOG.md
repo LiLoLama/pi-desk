@@ -1,6 +1,6 @@
 # Pi Desk für macOS – Änderungen
 
-## 0.6.1 – 21.10.2026
+## 0.6.1 – 04.12.2026
 
 - Pi Desk stürzt nicht mehr ab, wenn ein Modell sehr lange Gedanken streamt, zum Beispiel GLM 5.3 mit hohem Denkaufwand.
 - „Aktueller Gedanke“ zeigt während der Arbeit die neuesten Zeilen in einem Bereich mit fester Höhe. Vollständig stehen die Gedanken danach wie gewohnt unter „Gedanken des Modells“.

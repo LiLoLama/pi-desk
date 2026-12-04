@@ -1,6 +1,6 @@
 import {readdir,readFile,writeFile,mkdir,realpath,stat,rename,rm,statfs,access,open} from 'node:fs/promises';
 import path from 'node:path';import os from 'node:os';import http from 'node:http';import net from 'node:net';
-import {spawn} from 'node:child_process';import {createHash,randomBytes,randomUUID} from 'node:crypto';
+import {spawn} from 'node:child_process';import {createWriteStream} from 'node:fs';import {createHash,randomBytes,randomUUID} from 'node:crypto';
 const GiB=1024**3;
 export const runtimeSources={
  gguf:{url:'https://github.com/ggml-org/llama.cpp/releases/download/b11013/llama-b11013-bin-macos-arm64.tar.gz',sha:'e6e0c82862f409d2250e077562177caccf4fc0ff33ed712701aca902a531bd51'},
@@ -16,6 +16,44 @@ export function suitability(bytes,memory=os.totalmem()){if(!bytes)return {fit:'G
 // The agent's system prompt with tool definitions alone needs about 10k tokens.
 const contextSteps=[16384,32768,65536,131072,262144,524288,1048576];
 export const defaultContextSize=32768,minimumAgentContext=16384;
+// Reasoning models (Qwen 3.x and similar) often think for several thousand tokens before their first tool call.
+// A fixed 2048-token cap ended those turns as `length` with neither text nor tool call; OMP then treats the turn as
+// context overflow, compacts and shakes every tool result into an artifact placeholder. The budget scales with the context.
+export const mlxLauncherSource=`# Pi Desk: startet mlx_lm.server mit nachsichtigem Werkzeug-Parser (wird beim Modellstart neu geschrieben).
+import json, logging, sys
+from mlx_lm import server
+from mlx_lm.tool_parsers import qwen3_coder
+
+_convert = qwen3_coder._convert_param_value
+
+def _lenient(param_value, param_name, param_config):
+    try:
+        return _convert(param_value, param_name, param_config)
+    except Exception as e:
+        logging.warning("Pi Desk: Werkzeugparameter %r nicht lesbar (%s), als Text weitergegeben", param_name, type(e).__name__)
+        return param_value
+
+qwen3_coder._convert_param_value = _lenient
+
+_init = server.ToolCallFormatter.__init__
+
+def _init_safe(self, tool_parser, tools, streaming=False):
+    def safe(text, tools_):
+        try:
+            return tool_parser(text, tools_)
+        except (ValueError, json.JSONDecodeError):
+            raise
+        except Exception as e:
+            raise ValueError(type(e).__name__ + ": " + str(e)) from e
+    _init(self, safe if tool_parser else tool_parser, tools, streaming)
+
+server.ToolCallFormatter.__init__ = _init_safe
+sys.argv[0] = "mlx_lm.server"
+server.main()
+`;
+export function outputTokenLimit(contextSize){const n=Number(contextSize)>0?Number(contextSize):defaultContextSize;return Math.min(16384,Math.max(4096,Math.floor(n/4)));}
+// The gateway pins the model and caps output at the budget OMP was told about (maxTokens in models.yml).
+export function gatewayRequest(input,model,outputLimit){const out={...input};out.model=model.format==='gguf'?'local':model.path;delete out.adapters;delete out.draft_model;const requested=Number(out.max_tokens??out.max_completion_tokens);delete out.max_completion_tokens;out.max_tokens=Math.min(requested>0?requested:outputLimit,outputLimit);return out;}
 const ggufSizes={0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8};
 export async function ggufMetadata(file){const fh=await open(file,'r');let buf=Buffer.alloc(0),pos=0,offset=0,read=0;
  const need=async n=>{while(buf.length-pos<n){const chunk=Buffer.alloc(Math.max(1<<20,n));const {bytesRead}=await fh.read(chunk,0,chunk.length,offset);if(!bytesRead)throw Error('GGUF-Kopf unvollständig.');offset+=bytesRead;if((read+=bytesRead)>256*1024**2)throw Error('GGUF-Kopf zu groß.');buf=Buffer.concat([buf.subarray(pos),chunk.subarray(0,bytesRead)]);pos=0;}};
@@ -93,15 +131,54 @@ export class LocalModels {
  async download(repo,format,filename,destination,signal,expectedRevision){const info=await catalogFiles(repo,format,signal);if(expectedRevision&&info.revision!==expectedRevision)throw Error('Die Modellversion hat sich geändert. Details neu öffnen und erneut auswählen.');let files=info.files;if(format==='gguf'){const chosen=files.find(f=>f.name===filename);if(!chosen)throw Error('Modelldatei nicht gefunden.');const split=filename.match(/^(.*)-\d{5}-of-(\d{5})\.gguf$/);files=split?files.filter(f=>f.name.startsWith(split[1]+'-')&&f.name.endsWith('-of-'+split[2]+'.gguf')):[chosen];}
  const targetRoot=await this.downloadTarget(destination);const total=files.reduce((n,f)=>n+f.bytes,0);if(!total||files.some(f=>!f.bytes))throw Error('Downloadgröße nicht verfügbar. Bitte später erneut versuchen.');const disk=await statfs(targetRoot);if(total+GiB>disk.bavail*disk.bsize)throw Error('Nicht genug freier Speicher im Zielordner.');
  const final=path.join(targetRoot,repo.replace('/','--')+'--'+info.revision.slice(0,8)+(format==='gguf'?'--'+hash(filename):''));if(await exists(final))throw Error('Dieses Modell liegt bereits im Zielordner. Bibliothek aktualisieren.');const stage=path.join(targetRoot,'.pi-download-'+randomUUID());await mkdir(stage,{mode:0o700});this.job.total=total;this.job.label='Modell herunterladen …';try{for(const f of files){signal.throwIfAborted();await this.downloadFile(`https://huggingface.co/${repo}/resolve/${info.revision}/${f.name.split('/').map(encodeURIComponent).join('/')}`,path.join(stage,f.name),{signal,sha:f.sha,max:f.bytes});if((await stat(path.join(stage,f.name))).size!==f.bytes)throw Error('Datei unvollständig.');}await rename(stage,final);await this.scan();}catch(e){await rm(stage,{recursive:true,force:true});throw e;}}
- async stop(){const child=this.child;this.child=null;this.active=null;if(this.proxy){this.proxy.closeAllConnections();await new Promise(r=>this.proxy.close(r));this.proxy=null;}if(child&&child.exitCode===null){child.kill('SIGTERM');await new Promise(r=>{const t=setTimeout(()=>{child.kill('SIGKILL');r();},4000);child.once('exit',()=>{clearTimeout(t);r();});});}}
+ async stop(){const child=this.child;this.child=null;this.active=null;this.engine=null;if(this.proxy){this.proxy.closeAllConnections();await new Promise(r=>this.proxy.close(r));this.proxy=null;}if(child&&child.exitCode===null){child.kill('SIGTERM');await new Promise(r=>{const t=setTimeout(()=>{child.kill('SIGKILL');r();},4000);child.once('exit',()=>{clearTimeout(t);r();});});}}
  async start(id,signal){await this.scan();const model=this.models.find(x=>x.id===id);if(!model)throw Error('Modelldatei nicht mehr vorhanden. Bibliothek aktualisieren.');await this.install(model.format,signal);await this.stop();this.active={id:model.id,name:model.name,state:'loading',error:''};this.job.label='Modell in den Speicher laden …';
  const port=await new Promise((resolve,reject)=>{const s=net.createServer();s.on('error',reject);s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});});const key=randomBytes(32).toString('hex');const runtime=await this.runtime(model.format);const contextSize=this.contextFor(model).size;
- const args=model.format==='gguf'?['--model',model.path,'--host','127.0.0.1','--port',String(port),'--alias','local','--ctx-size',String(contextSize),'--jinja','--api-key',key]:['-m','mlx_lm.server','--model',model.path,'--host','127.0.0.1','--port',String(port)];
- const child=spawn(runtime,args,{cwd:path.dirname(model.path),env:{...process.env,HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1',TOKENIZERS_PARALLELISM:'false'},stdio:['ignore','ignore','pipe']});this.child=child;let log='',failure='';child.stderr.on('data',b=>log=(log+b).slice(-4000));child.on('error',e=>failure=e.message);child.on('exit',code=>{if(this.child===child&&this.active){this.active.state='error';this.active.error=failure||`Engine beendet (${code}). ${log.slice(-500)}`;}});
- try{const deadline=Date.now()+180000;let ready=false;while(Date.now()<deadline){signal.throwIfAborted();if(failure||child.exitCode!==null)throw Error(failure||'Modell konnte nicht geladen werden: '+log.slice(-700));try{const r=await fetch(`http://127.0.0.1:${port}/v1/models`,{headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(1000)});if(r.ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,250));}if(!ready)throw Error('Modellstart dauert zu lange. Ein kleineres Modell versuchen.');
+ const args=model.format==='gguf'?['--model',model.path,'--host','127.0.0.1','--port',String(port),'--alias','local','--ctx-size',String(contextSize),'--jinja','--api-key',key]:[await this.mlxLauncher(),'--model',model.path,'--host','127.0.0.1','--port',String(port)];
+ const engine={model,port,key,runtime,args,cwd:path.dirname(model.path),log:''};this.engine=engine;
+ try{await this.spawnEngine(engine,signal);
  // App-owned gateway pins the model and accepts only authenticated model API traffic.
- this.proxy=http.createServer(async(req,res)=>{if(req.headers.authorization!=='Bearer '+key){res.writeHead(401);res.end();return;}if(req.url==='/v1/models'&&req.method==='GET'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:[{id:'local',object:'model'}]}));return;}if(req.url!=='/v1/chat/completions'||req.method!=='POST'){res.writeHead(404);res.end();return;}try{let raw='';for await(const b of req){raw+=b;if(raw.length>4000000)throw Error('Kontext zu groß.');}const input=JSON.parse(raw);input.model=model.format==='gguf'?'local':model.path;delete input.adapters;delete input.draft_model;input.max_tokens=Math.min(Number(input.max_tokens)||2048,4096);const abort=new AbortController();res.on('close',()=>abort.abort());const upstream=await fetch(`http://127.0.0.1:${port}/v1/chat/completions`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},body:JSON.stringify(input),signal:abort.signal});res.writeHead(upstream.status,{'Content-Type':upstream.headers.get('content-type')||'application/json'});for await(const chunk of upstream.body){if(!res.write(chunk))await new Promise(r=>res.once('drain',r));}res.end();}catch(e){if(!res.headersSent)res.writeHead(502);res.end(JSON.stringify({error:{message:e.message}}));}});
+ this.proxy=http.createServer((req,res)=>this.forward(req,res,engine,contextSize));
  await new Promise((resolve,reject)=>{this.proxy.once('error',reject);this.proxy.listen(0,'127.0.0.1',resolve);});this.active.state='ready';return {name:model.name.slice(0,80),kind:'openai',baseUrl:`http://127.0.0.1:${this.proxy.address().port}/v1`,models:['local'],apiKey:key,contextWindow:contextSize};
  }catch(e){await this.stop();throw e;}}
+ // mlx-lm bricht eine Antwort mitten im Stream ab, wenn das Modell einem Werkzeugaufruf kaputtes JSON mitgibt
+ // (Qwen 3.8, 04.12.2026: SyntaxError aus ast.literal_eval im qwen3_coder-Parser, OMP sah „stream closed before a finish_reason“).
+ // Das Startskript lässt unlesbare Parameter als Text durch; OMP meldet dem Modell dann den Formatfehler und es korrigiert sich.
+ async mlxLauncher(){const file=path.join(this.home,'pi-desk-mlx-server.py');await mkdir(this.home,{recursive:true});await writeFile(file,mlxLauncherSource);return file;}
+ // Engine output goes to local-models/engine.log as well: a hung or crashed engine is otherwise not diagnosable.
+ async spawnEngine(engine,signal){
+  const logFile=path.join(this.home,'engine.log');try{if((await stat(logFile)).size>8*1024**2)await rename(logFile,logFile+'.1');}catch{}
+  const sink=createWriteStream(logFile,{flags:'a',mode:0o600});sink.write(`\n=== ${new Date().toISOString()} ${engine.model.name} (${engine.model.format}) ===\n`);
+  const child=spawn(engine.runtime,engine.args,{cwd:engine.cwd,env:{...process.env,HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1',TOKENIZERS_PARALLELISM:'false'},stdio:['ignore','ignore','pipe']});
+  this.child=child;let failure='';child.stderr.on('data',b=>{engine.log=(engine.log+b).slice(-4000);sink.write(b);});child.on('error',e=>failure=e.message);
+  child.on('exit',code=>{sink.end(`=== Engine beendet (${code}) ===\n`);if(this.child===child&&this.active&&!engine.restarting){this.active.state='error';this.active.error=failure||`Engine beendet (${code}). ${engine.log.slice(-500)}`;}});
+  const deadline=Date.now()+180000;while(Date.now()<deadline){signal?.throwIfAborted();if(failure||child.exitCode!==null)throw Error(failure||'Modell konnte nicht geladen werden: '+engine.log.slice(-700));try{const r=await fetch(`http://127.0.0.1:${engine.port}/v1/models`,{headers:{Authorization:'Bearer '+engine.key},signal:AbortSignal.timeout(1000)});if(r.ok)return child;}catch{}await new Promise(r=>setTimeout(r,250));}
+  throw Error('Modellstart dauert zu lange. Ein kleineres Modell versuchen.');}
+ // A wedged engine (mlx-lm 0.31: an exception in the batch loop silently kills its generation thread) keeps the
+ // connection open forever and the agent waits all night. If no byte arrives for stallMs, the engine is restarted and
+ // the request fails, so OMP retries it. MLX sends `: keepalive` while reading long prompts; llama.cpp stays silent,
+ // hence its longer limit.
+ stallMs(engine){return this.stallLimits?.[engine.model.format]??(engine.model.format==='mlx'?180000:900000);}
+ async restartEngine(engine,reason){
+  if(engine.restart)return engine.restart;
+  engine.restarting=true;if(this.active)this.active.state='loading';
+  engine.restart=(async()=>{const old=this.child;try{if(old&&old.exitCode===null){old.kill('SIGKILL');await new Promise(r=>{if(old.exitCode!==null)return r();old.once('exit',r);});}
+   await this.spawnEngine(engine);if(this.engine===engine&&this.active){this.active.state='ready';this.active.error='';}this.restarts=(this.restarts||0)+1;
+  }catch(e){if(this.active){this.active.state='error';this.active.error='Engine-Neustart nach '+reason+' fehlgeschlagen: '+e.message;}}
+  finally{engine.restarting=false;engine.restart=null;}})();
+  return engine.restart;}
+ async forward(req,res,engine,contextSize){const key=engine.key,model=engine.model;
+  if(req.headers.authorization!=='Bearer '+key){res.writeHead(401);res.end();return;}if(req.url==='/v1/models'&&req.method==='GET'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:[{id:'local',object:'model'}]}));return;}if(req.url!=='/v1/chat/completions'||req.method!=='POST'){res.writeHead(404);res.end();return;}
+  const abort=new AbortController();let stalled=false,timer=null;
+  try{let raw='';for await(const b of req){raw+=b;if(raw.length>4000000)throw Error('Kontext zu groß.');}const input=gatewayRequest(JSON.parse(raw),model,outputTokenLimit(contextSize));
+   if(engine.restart)await engine.restart;
+   res.on('close',()=>abort.abort());
+   let last=Date.now();const limit=this.stallMs(engine);timer=setInterval(()=>{if(Date.now()-last>limit){stalled=true;clearInterval(timer);abort.abort();this.restartEngine(engine,'Stillstand');}},Math.min(5000,limit/4));
+   const upstream=await fetch(`http://127.0.0.1:${engine.port}/v1/chat/completions`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},body:JSON.stringify(input),signal:abort.signal});last=Date.now();
+   res.writeHead(upstream.status,{'Content-Type':upstream.headers.get('content-type')||'application/json'});for await(const chunk of upstream.body){last=Date.now();if(!res.write(chunk))await new Promise(r=>res.once('drain',r));}res.end();}
+  catch(e){const message=stalled?`Die lokale Engine hat ${Math.round(this.stallMs(engine)/60000)} Minuten nichts geliefert und wird neu gestartet. Bitte erneut versuchen.`:e.message;
+   // Mid-stream the status is already sent: cut the connection so the client sees a failed request, not a short answer.
+   if(res.headersSent)res.destroy(Error(message));else{res.writeHead(stalled?503:502,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{message}}));}}
+  finally{clearInterval(timer);}}
  async close(){this.closing=true;this.cancel();await this.promise?.catch(()=>{});await this.stop();}
 }

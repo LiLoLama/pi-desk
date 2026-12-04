@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {mkdtemp,mkdir,writeFile,readFile,rm,symlink} from 'node:fs/promises';import {LocalModels,scanFolders,suitability,ggufMetadata,ggufProfile,kvProfile,configProfile,contextOptions,defaultContext} from '../local-models.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import {mkdtemp,mkdir,writeFile,readFile,rm,symlink} from 'node:fs/promises';import {LocalModels,scanFolders,suitability,ggufMetadata,ggufProfile,kvProfile,configProfile,contextOptions,defaultContext,outputTokenLimit,gatewayRequest} from '../local-models.mjs';
 test('library scans deduplicated roots, MLX, GGUF shards and preserves files',async()=>{
  const root=await mkdtemp('/private/tmp/pi-library-unit-');try{
  const models=root+'/models';await mkdir(models);await writeFile(models+'/tiny.gguf','GGUF');await writeFile(models+'/mmproj.gguf','projection');
@@ -59,4 +59,17 @@ test('download folder stays connected behind a symlinked data directory',async()
  const fresh=new LocalModels(freshLink);await fresh.init();assert.deepEqual(fresh.config.folders,[path.join(freshReal,'local-models','models')]);assert.equal(await fresh.downloadTarget(path.join(freshLink,'local-models','models')),fresh.config.folders[0]);
  await c.close();await fresh.close();
  }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('output budget scales with the context so reasoning models can reach their tool call',()=>{
+ assert.equal(outputTokenLimit(16384),4096);assert.equal(outputTokenLimit(32768),8192);assert.equal(outputTokenLimit(65536),16384);assert.equal(outputTokenLimit(262144),16384);assert.equal(outputTokenLimit(undefined),8192);
+ const limit=outputTokenLimit(32768),gguf={format:'gguf',path:'/m/q.gguf'};
+ // OMP sends the model's maxTokens; the gateway must pass it through instead of clamping thinking turns to 2048.
+ assert.equal(gatewayRequest({model:'x',max_tokens:8192},gguf,limit).max_tokens,8192);
+ assert.equal(gatewayRequest({model:'x'},gguf,limit).max_tokens,8192);
+ assert.equal(gatewayRequest({max_tokens:999999},gguf,limit).max_tokens,8192);
+ assert.equal(gatewayRequest({max_tokens:24},gguf,limit).max_tokens,24);
+ const alt=gatewayRequest({max_completion_tokens:6000,adapters:['a'],draft_model:'d'},gguf,limit);
+ assert.equal(alt.max_tokens,6000);assert.equal(alt.max_completion_tokens,undefined);assert.equal(alt.adapters,undefined);assert.equal(alt.draft_model,undefined);assert.equal(alt.model,'local');
+ assert.equal(gatewayRequest({},{format:'mlx',path:'/m/mlx'},limit).model,'/m/mlx');
 });

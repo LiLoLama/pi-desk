@@ -42,5 +42,9 @@ test('managed local model reports the engine context window to OMP',async()=>{
  assert.equal(parse(await readFile(store.models,'utf8')).providers['pi-desk-local'].models[0].contextWindow,65536);
  await store.managedLocal({name:'Ministral',kind:'openai',baseUrl:'http://127.0.0.1:4555/v1',models:['local'],apiKey:'k'});
  assert.equal(parse(await readFile(store.models,'utf8')).providers['pi-desk-local'].models[0].contextWindow,32768);
+ // A fixed 2048-token cap ended every longer thinking turn as `length` without a tool call.
+ assert.equal(parse(await readFile(store.models,'utf8')).providers['pi-desk-local'].models[0].maxTokens,8192);
+ await store.managedLocal({name:'Ministral',kind:'openai',baseUrl:'http://127.0.0.1:4555/v1',models:['local'],apiKey:'k',contextWindow:65536});
+ assert.equal(parse(await readFile(store.models,'utf8')).providers['pi-desk-local'].models[0].maxTokens,16384);
  }finally{await rm(root,{recursive:true,force:true});}
 });

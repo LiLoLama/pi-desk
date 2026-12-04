@@ -15,7 +15,7 @@ import {listFiles,textFile,gitChanges} from './files.mjs';
 import {Plugins} from './plugins.mjs';
 import {listWorktrees,addWorktree,removeWorktree,gitOverview} from './worktrees.mjs';
 import {listRules,saveRule} from './rules.mjs';
-import {syncRpcMessage,queueFromSnapshot,rpcStateBusy,reloadable} from './rpc-contract.mjs';
+import {syncRpcMessage,queueFromSnapshot,rpcStateBusy,reloadable,slimRpcEvent,createUpdateCoalescer,delivery} from './rpc-contract.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url));
 let port=Number(process.env.PI_DESK_PORT??8767),origin=`http://127.0.0.1:${port}`;
 const nativeToken=process.env.PI_DESK_NATIVE_TOKEN;
@@ -39,7 +39,8 @@ let db={projects:[],tasks:[]};try{db=JSON.parse(await readFile(path.join(data,'d
 let saveQueue=Promise.resolve();function save(){const payload=JSON.stringify(db,null,2);saveQueue=saveQueue.then(async()=>{const f=path.join(data,'desk.json');await writeFile(f+'.tmp',payload,{mode:0o600});await rename(f+'.tmp',f);});return saveQueue;}
 const clients=new Set(),workers=new Map(),starting=new Map();let authPromise,authWorker;
 const cookie=randomBytes(32).toString('hex');
-function broadcast(event){for(const res of clients){if(res.writableLength>2000000){res.destroy();clients.delete(res);}else res.write(`data: ${JSON.stringify(event)}\n\n`);}}
+function broadcast(event,droppable=false){for(const res of clients){const action=delivery(res.writableLength,droppable);if(action==='drop'){res.destroy();clients.delete(res);}else if(action==='write')res.write(`data: ${JSON.stringify(event)}\n\n`);}}
+const rpcUpdates=createUpdateCoalescer((id,event)=>broadcast({type:'rpc',id,event},event.type==='message_update'));
 function snapshot(){return {projects:db.projects,tasks:db.tasks.map(t=>({...t,busy:workers.get(t.id)?.busy||false})),authBusy:authWorker?.busy||false};}
 // MCP logins reach OMP only on its next start: idle workers restart now, busy ones once their work is done.
 function reloadForMcp(){for(const w of workers.values())w.reloadWhenIdle=true;if(authWorker)authWorker.reloadWhenIdle=true;changed();}
@@ -106,7 +107,7 @@ const rpc=new Rpc(path.join(here,'runtime/omp'),args,{...process.env,PI_CODING_A
 rpc.on('frame',f=>{if(['message_start','message_update','message_end'].includes(f.type)){syncRpcMessage(w.messages,w.messageIds,f);if(f.type==='message_start'&&f.message?.role==='user')dropQueued(w,id,previewMessage(f.message));}if(f.type==='queue_update')syncQueue(w,id,{steering:f.steering,followUp:f.followUp});if(f.type==='agent_start')w.busy=true;if(f.type==='prompt_result'){if(f.status==='error'){w.error=f.error?.message||'Agentenlauf fehlgeschlagen.';}if(f.sessionSettled===true||f.agentInvoked===false){w.busy=false;refreshRuntime(w).then(()=>changed());}}if(f.type==='session_settled'){w.busy=false;refreshRuntime(w).then(()=>changed());}if(f.type==='agent_end'&&f.isTerminal!==false){refreshRuntime(w).then(()=>changed());}if(f.type==='response'&&!f.success){w.error=f.error; if(f.command==='prompt')w.busy=false;}
 if(f.type==='extension_ui_request'){if(f.method==='cancel')w.pending.delete(f.targetId);else if(['confirm','input','editor','select','open_url'].includes(f.method))w.pending.set(f.id,f);else if(f.method==='notify')w.notice=f.message;}
 if(['subagent_lifecycle','subagent_progress','subagent_event'].includes(f.type))refreshRuntime(w);
-if(!['response','ready','available_commands_update'].includes(f.type))broadcast({type:'rpc',id,event:f});if(f.type==='response'&&!f.success)broadcast({type:'failure',id,error:f.error});});
+if(!['response','ready','available_commands_update'].includes(f.type))rpcUpdates.push(id,slimRpcEvent(f));if(f.type==='response'&&!f.success)broadcast({type:'failure',id,error:f.error});});
 rpc.on('closed',e=>{if(w.intentional)return;w.busy=false;w.pending.clear();if(w.queue.length){w.queue=[];broadcast({type:'queue',id,queue:[]});}w.error=e.message;broadcast({type:'failure',id,error:e.message});changed();});
 await rpc.start();
 if(task){

@@ -2,6 +2,7 @@ import {readFile,writeFile,rename,unlink,mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {parseDocument} from 'yaml';
+import {outputTokenLimit} from './local-models.mjs';
 
 const defaults={
   version:1,connections:[],instructions:'',thinking:'auto',
@@ -32,7 +33,7 @@ function providerConfig(c) {
   const base=c.baseUrl.replace(/\/v1\/?$/,'');
   return {baseUrl:c.kind==='ollama'?base:c.baseUrl,api:c.kind==='ollama'?'openai-responses':'openai-completions',
     ...(c.apiKey?{apiKey:c.apiKey}:{auth:'none'}),
-    ...(c.models.length?{models:c.models.map(id=>({id,name:c.managed?c.name:id,reasoning:false,input:['text'],contextWindow:c.managed?c.contextWindow:32768,maxTokens:c.managed?2048:4096}))}:
+    ...(c.models.length?{models:c.models.map(id=>({id,name:c.managed?c.name:id,reasoning:false,input:['text'],contextWindow:c.managed?c.contextWindow:32768,maxTokens:c.managed?outputTokenLimit(c.contextWindow):4096}))}:
       {discovery:{type:c.kind==='openai'?'openai-models-list':c.kind}})};
 }
 export class SettingsStore {

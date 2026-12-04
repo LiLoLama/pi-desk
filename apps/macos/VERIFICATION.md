@@ -196,3 +196,128 @@ Rückmeldung von Ulrike: Projekte ließen sich weder umbenennen noch aus der Lis
 
 - Wiederherstellen eines Chats aus „Archiv & Papierkorb“ in der Oberfläche (nur per Servertest belegt).
 - Neu-Zuordnen, während ein Chat des Projekts geöffnet ist und OMP schon läuft (der Server beendet den Worker im Leerlauf; in der Oberfläche nicht durchgespielt).
+
+## 0.6.1 – Absturz bei langen Modellgedanken · 21.10.2026
+
+Drei Abstürze von 0.6.0 (21.10.2026, 00:09, 00:10 und 00:16) mit GLM 5.3 über OpenRouter, Denkaufwand „high“. Absturzberichte und Unified Log zeigen jeweils dieselbe AppKit-Ausnahme: „The window has been marked as needing another Update Constraints in Window pass, but it has already had more Update Constraints in Window passes than there are views in the window.“ Auslöser im Stack ist `SplitViewChildController.hostingView(_:didUpdateMinSize:maxSize:)`: Die Mindestgröße der Chatspalte änderte sich während des Constraint-Durchlaufs. Beide gespeicherten Antworten enthielten nur Gedanken (2.338 bzw. 3.527 Zeichen) und endeten als `aborted`, rund 10 s nach dem Senden.
+
+Ursache: `WorkingStatus` zeigte `currentThinking` vollständig und ohne Höhenbegrenzung außerhalb der scrollbaren Chatliste. Mit jedem Delta wuchs der Bereich, bis die Chatspalte mehr Höhe verlangte als das Fenster bot (1127 × 704). Die Anzeige gibt es seit `de08464` (02.10.2026). Frühere lange Gedanken (Opus, bis 8.605 Zeichen) stammen aus der Zeit davor. Andere Modelle sind ebenso betroffen, sobald ihre Gedanken lang genug werden.
+
+Korrektur: „Aktueller Gedanke“ ist auf 150 pt begrenzt, unten ausgerichtet und oben abgeschnitten (`fixedSize` → `frame(maxHeight: 150, alignment: .bottom)` → `clipped()` → `fixedSize`). Kurze Gedanken behalten ihre Höhe. Gesetzt werden nur die letzten 2.000 Zeichen ab einer Absatz- oder Wortgrenze (`thinkingTail`), weil der vollständig gesetzte Text den Haupt-Thread bei langen Gedanken sekundenlang blockierte (siehe nächster Abschnitt). Ein `ScrollView` mit `ScrollViewReader` verhinderte den Absturz ebenfalls, folgte in der App aber nicht dem neuesten Text (im Offscreen-Harness schon) und wurde verworfen.
+
+### Nachgewiesen
+
+- Reproduktion ohne externe Inferenz: lokaler OpenAI-kompatibler Fixture-Anbieter, der nicht-repetitive `reasoning_content`-Deltas streamt (12 Zeichen alle 15 ms), dazu ein isoliertes `PI_DESK_DATA`-Profil in `/private/tmp`. Bedienung über System Events. Die unveränderte 0.6.0 stürzte 6 s nach dem Senden ab, mit derselben Meldung und derselben Fenstergröße {1127, 704} wie im Nutzerbericht.
+- Korrigierter Build (`native/build.py`, ad-hoc): Läufe mit 9.000 und 20.000 Zeichen Gedanken ohne Absturz und ohne neuen Absturzbericht. In der Sitzungsdatei stehen jeweils `stopReason: stop` mit den vollständigen Gedanken und der Antwort. Screenshots bei 4, 10 und 18 s zeigen den begrenzten Bereich mit dem jeweils neuesten Text.
+- Offscreen-Harness (SwiftUI, macOS 14 als Ziel): Die eingesetzte Variante misst 14 pt bei einzeiligem und 150 pt bei langem Text (Text-Stellvertreter statt `ChatMarkdown`).
+- Echte Läufe des Nutzers mit dem ersten 0.6.1-Build, nur mit der Höhenbegrenzung (21.10.2026, 00:35–00:53), darunter GLM 5.3 mit 64.380 Zeichen Gedanken und MiMo v2.6 Pro mit 102.051 Zeichen: kein Absturz und kein neuer Absturzbericht.
+- `npm test` in `apps/macos`: 74 von 74 Tests bestanden (Stand nach beiden 0.6.1-Korrekturen).
+
+### Offen
+
+- Lauf unter macOS 14 und 15: nur auf macOS 27 geprüft.
+- Developer-ID-Build, Notarisierung, Release und Update 0.6.0 → 0.6.1 über den Feed: noch nicht erfolgt.
+- Während des Streamens lässt sich im Bereich „Aktueller Gedanke“ nicht zurückscrollen; das ist so gewollt.
+
+## 0.6.1 – Ständiges Neuverbinden bei parallelen Chats · 21.10.2026
+
+Gemeldet mit fünf gleichzeitig laufenden Chats (gleicher Prompt, verschiedene Modelle): Unten links erschien immer wieder „Verbinden …“. Danach lud der offene Chat neu, sprang an eine andere Stelle, und eingeklappte Bereiche waren wieder aufgeklappt.
+
+Ursache, in drei Teilen:
+- Der Host leitete jedes OMP-Ereignis aller Chats an die App weiter. Jedes `message_update` enthält die ganze bisherige Nachricht, dazu in `assistantMessageEvent.partial` ein zweites Mal. Ein einzelner Chat mit 9.000 Zeichen Gedanken erzeugte so 7,6 MB in 12 s (755 Ereignisse, bis 28 KB je Ereignis).
+- Die App las und dekodierte den Ereignisstrom auf dem Haupt-Thread (`Desk` ist `@MainActor`). Während des Renderns blieb die Leitung ungelesen. Lag mehr als 2 MB ungelesen, kappte der Host die Verbindung ([server.mjs](server.mjs), `broadcast`).
+- Nach dem Wiederverbinden rief die App `select(id)` auf. Das leert Nachrichten, Warteschlange und Arbeitsstatus und lädt den Chat neu. Dabei gehen Scrollposition und `@State` der Klappbereiche verloren; „Agent arbeitet“ startet wieder aufgeklappt.
+
+Korrektur:
+- Host: `slimRpcEvent` entfernt das doppelte `partial`; keiner der beiden Clients liest es. `createUpdateCoalescer` bündelt `message_update` je Chat und Nachricht auf 100 ms. Andere Ereignisse eines Chats schicken offene Stände vorher ab, die Reihenfolge bleibt also erhalten. `delivery` überspringt `message_update` bei mehr als 500 KB Rückstau; erst über 2 MB wird die Verbindung wie bisher gekappt. Alles in `rpc-contract.mjs`.
+- App: `readEvents` liest und dekodiert den Strom abseits des Haupt-Threads. `EventInbox` (`native/EventInbox.swift`) reicht Ereignisse gesammelt an den Haupt-Thread und ersetzt einen noch nicht verarbeiteten Zwischenstand derselben Nachricht, solange danach kein anderes Ereignis dieses Chats kam.
+- App: Nach dem Wiederverbinden lädt `resync(id)` den Stand, ohne den Chat vorher zu leeren. Nachrichten-IDs sind Listenpositionen und bleiben dabei stabil.
+
+### Nachgewiesen
+
+- Reproduktion vor der Korrektur: instrumentierte Kopie des 0.6.1-Builds (Protokoll in `broadcast` und an den Routen), isoliertes Profil, fünf Chats mit dem Fixture-Anbieter (je 20.000 Zeichen Gedanken), Prompts über die lokale API. Der Host kappte die Verbindung innerhalb von 30 s dreimal, jeweils bei gut 2 MB Rückstau (2.001.928, 2.008.120 und 2.019.660 Bytes). In der Test-App war dabei kein Chat geöffnet.
+- Nach den Host-Änderungen, mit geöffnetem Chat: kein Kappen mehr, aber ab etwa 20 s 349 übersprungene Zwischenstände. Die App hing also weiter hinterher.
+- Nach dem Lesen abseits des Haupt-Threads: kein Kappen und kein übersprungener Zwischenstand; rund 210 Ereignisse und bis 3,5 MB je 5 s zugestellt (etwa 0,7 MB/s).
+- Erzwungenes Trennen 10 s nach dem ersten Prompt: Die App verband sich nach 2 s neu und lud den Chat einmal nach. Laut Accessibility-Abfrage alle 0,25 s stand der Status durchgehend auf „OMP arbeitet …“, nie auf „Verbinden …“ oder „Sitzung öffnen …“.
+- Hänger des Haupt-Threads, gemessen am Abstand dieser Abfragen über den ganzen Lauf: mit vollständig gesetztem „Aktueller Gedanke“ bis 7,8 s (vier Abstände über 1 s); mit `thinkingTail` höchstens 0,4 s (keiner über 1 s), bis alle Chats fertig waren (29 s).
+- `test/rpc-contract.test.mjs`: Entfernen von `partial`, Bündeln je Chat und Nachricht samt Reihenfolge, Überspringen bei Rückstau. `test/event-inbox.test.mjs` übersetzt `EventInbox.swift` mit `test/event-inbox-checks.swift`: Ersetzen, Reihenfolge, Lieferung auf dem Haupt-Thread, Zuführung von einem zweiten Thread. Gegenprobe: Ohne Ersetzen schlägt die Prüfung fehl.
+- `npm test`: 74 von 74 bestanden. Swift-Typecheck und `native/build.py` ohne Warnungen.
+
+### Offen
+
+- Dass Scrollposition und eingeklappte Bereiche ein Wiederverbinden tatsächlich überstehen, ist nur aus dem Code abgeleitet (der Chat wird nicht mehr geleert, die IDs bleiben gleich). Sichtbar belegt ist es nicht: Das Testfenster lag verdeckt, Fensteraufnahmen per `screencapture -l` blieben leer, und Accessibility liefert den Chattext nicht.
+- Sichtprüfung des gekürzten „Aktueller Gedanke“ (Beginn an Absatz- oder Wortgrenze): nicht erneut per Bildschirmfoto belegt.
+- Echte parallele Läufe mit mehreren Anbietern nach dieser Korrektur: stehen aus.
+- Die Browser-Entwicklungsansicht (`public/app.js`) erhält dieselben gebündelten Ereignisse; dort nicht geprüft.
+
+## 0.6.1 – Lokales Modell bricht ab, Chat rutscht beim Klappen weg · 04.12.2026
+
+Gemeldet mit Qwen 3.8 27B uncensored (lokal, GGUF, 32k Kontext), Aufgabe „alle Songs herunterladen“: Der Chat hörte mehrfach auf, ohne fertig zu sein; auf „bist du fertig?“ begann das Modell mehr oder weniger von vorn. Werkzeugergebnisse standen nur noch als `[shaken ~912 tokens — recover: artifact://13 (region 2)]` da. Dazu ließen sich „Gedanken des Modells“ und „Ausgeführte Arbeit“ während der Arbeit nur hakelig klappen, und das Chatfenster rutschte nach unten, bis Chat oder Eingabefeld halb oder ganz verschwanden.
+
+### Ursache 1: festes Ausgabe-Limit von 2.048 Token
+
+- `settings.mjs` (`providerConfig`) meldete OMP für das verwaltete lokale Modell `maxTokens: 2048`, das Gateway in `local-models.mjs` kappte jede Anfrage auf höchstens 2.048 (Standard) bzw. 4.096.
+- Belegt in Sitzung `2026-12-03T17-07-57-794Z_01a23ce0…` und `~/.omp/logs/omp.2026-12-03.69802.log`: Jede abgebrochene Antwort hat `stopReason: length`, `output: 2048`, nur Gedanken (5.816 bis 9.289 Zeichen), weder Text noch Werkzeugaufruf. OMP protokolliert danach jeweils „Compaction triggered by response.incomplete (length stop, no promotion target)“, Methoden `remote, snapcompact, handoff, shake, soft`. Die Kompaktierungsschwelle liegt bei 32k Kontext bei rund 16k (OMP reserviert 16.384 Token), der Chat lag mit 17k bis 22k darüber.
+- „shake“ ist eine OMP-Kompaktierung: Sie ersetzt Werkzeugergebnisse durch `[shaken ~N tokens — recover: artifact://ID (region R)]` und schreibt die Originale in ein Artefakt. Das `read`-Werkzeug kann `artifact://ID` lesen, das Modell tat es aber nicht. Es sah also seine Ergebnisse nicht mehr, dachte wieder lange nach und lief erneut ins Limit. Nach drei solchen Antworten gibt OMP auf.
+- Die Aufgabe selbst geht bei einer neuen Nachricht nicht verloren: Die Kompaktierungszusammenfassung enthält das Ziel. Verloren sind die Werkzeugergebnisse; deshalb prüft das Modell den Stand jedes Mal neu.
+
+Korrektur: `outputTokenLimit(contextSize)` = ein Viertel des Kontexts, mindestens 4.096, höchstens 16.384 (16k → 4.096, 32k → 8.192, ab 64k → 16.384). Daraus `maxTokens` in `models.yml` und die Obergrenze im Gateway. `gatewayRequest` übernimmt auch `max_completion_tokens`, kleinere Werte (z. B. 512 für Zusammenfassungen) bleiben erhalten.
+
+### Ursache 2: Arbeitsstatus ohne Höhengrenze, Scroll-Anker am unteren Rand
+
+- `WorkingStatus` steht außerhalb der scrollbaren Chatliste, ist standardmäßig aufgeklappt und listete jeden Schritt des laufenden Turns (je zwei Zeilen). Bei vielen Schritten wurde er höher als das Fenster; die Chatliste schrumpfte auf null, dann wurde der Fensterinhalt über den Rand geschoben (dieselbe Mechanik wie der Absturz oben, dort mit „Aktueller Gedanke“).
+- `ChatScroll` nutzte `.defaultScrollAnchor(.bottom)` für alle Rollen. Jede Höhenänderung hielt den unteren Rand fest: Aufklappen schob den angeklickten Kopf nach oben aus dem Blick, Zuklappen ließ die Liste springen.
+- Je Render wurden die laufenden Werkzeugergebnisse für jede Nachrichtengruppe neu bestimmt (quadratisch in der Nachrichtenzahl, bei jedem Delta).
+
+Korrektur: `WorkingStatus` zeigt die letzten drei Schritte und davor „N frühere Schritte · nach Abschluss im Chat“. Ab macOS 15 übernimmt `FollowingScroll`: kein Anker für Größenänderungen mehr, Mitlaufen ans Ende ausdrücklich per `ScrollPosition`, solange man unten war. Ob die Person scrollt, entscheidet `onScrollPhaseChange`, damit Zwischenstände des programmatischen Scrollens das Mitlaufen nicht abschalten. Klappbereiche in der Liste melden sich über `chatWillToggle`; danach läuft der Chat erst wieder mit, wenn man selbst ans Ende scrollt. Die laufenden Werkzeug-IDs werden einmal je Render bestimmt.
+
+### Nachgewiesen
+
+- `test/length-stop.test.mjs`: echte OMP-Runtime, Modelleintrag aus `SettingsStore.managedLocal`, Fixture mit 3.000 Token Gedanken vor dem zweiten Werkzeugaufruf und 20k gemeldetem Kontext. Mit Korrektur: kein `length`, kein `[shaken`, keine Kompaktierung, Abschlusstext erreicht. Gegenprobe mit 2.048: Der Test schlägt fehl; im Lauf davor stand das erste Werkzeugergebnis als `[shaken ~210 tokens — recover: artifact://0 (region 1)]` in der Sitzung, gefolgt von drei `length`-Antworten.
+- `test/local-models.test.mjs` und `test/settings.test.mjs`: Limit je Kontextlänge, Gateway-Normalisierung, `maxTokens` in `models.yml`.
+- Oberfläche, je eine umbenannte Kopie mit isoliertem `PI_DESK_DATA`, Fixture mit 40 Werkzeugschritten (je rund 5 s Gedanken), Bedienung und Messung per Accessibility (AXPress, Positionen), Fenster 1180 × 800:
+  - 0.6.0 (installierte App): Das Eingabefeld wanderte von 786 auf 919, 967, 1001 und war dann nicht mehr auffindbar (Fensterunterkante 945). Die Chatliste schrumpfte auf 52 pt. Aufgeklappte Köpfe sprangen von 307 auf −60 bzw. 242 auf −41. Bildschirmfoto: Chat leer, nur „Datei lesen“-Zeilen, Seitenleiste nach oben verschoben.
+  - Korrigierter Build: Eingabefeld in allen Messungen bei 786–850. Aufklappen während der Arbeit verschiebt den Kopf nur um die Höhenänderung des Arbeitsstatus (399 → 379, 303 → 329), im Leerlauf bleibt er stehen (vorher 286 → −296). Arbeitsstatus zu- und aufklappen ändert nur die Höhe der Chatliste. Ohne Eingriff läuft die Liste mit; nach einem Klappen bleibt die Leseposition, nach Scrollrad ans Ende läuft sie wieder mit (Bildschirmfotos bei 13, 28 und 36 Schritten).
+- `npm test`: 76 von 76 bestanden. Swift-Typecheck ohne Warnungen, `native/build.py` erfolgreich.
+
+### Offen
+
+- Ein echter Lauf mit Qwen 3.8 27B nach der Korrektur steht aus. Neigt das Modell zu Denkschleifen (im Log dreimal „Thinking loop detected“), helfen die Qwen-Empfehlungen zum Sampling (u. a. `presence_penalty`); das Gateway setzt keine Sampling-Werte.
+- macOS 14 nutzt weiter `ScrollViewReader` mit Sprung ans Ende bei jeder Nachricht; nur auf macOS 27 geprüft.
+- Mitlaufen nach Klappen ist nur mit Scrollrad-Ereignissen geprüft, nicht mit Trackpad.
+
+## 0.6.1 – Lokale Engine bleibt hängen · 04.12.2026
+
+Nach Umstellung auf 128k Kontext (Qwen 3.8 27B Uncensored, MLX, mlx-lm 0.31.3) nahm die Engine um 01:37 eine Anfrage an und lieferte nichts mehr: Verbindung offen, CPU und GPU bei 0 %, alle Python-Threads warten auf Sperren (`sample`). OMP brach nach rund 14 Minuten selbst ab („OpenAI completions stream stalled“); die automatische Wiederholung blieb an derselben Engine wieder hängen.
+
+Ursache: nicht abschließend geklärt. Pi Desk hielt die Fehlerausgabe der Engine nur im Speicher. In `mlx_lm/server.py` läuft die Batch-Schleife (`batch_generator.next()`) ohne Fehlerbehandlung; eine Ausnahme dort beendet den Generierungs-Thread still, und jede Anfrage wartet danach ewig. Das passt zum Bild, ist aber nicht belegt.
+Nicht die Ursache: Kontextlänge und Ausgabe-Limit (eigene Instanz mit Kopie derselben Sitzung, ~31k Token, 128k, Limit 16.384: Antwort nach 60 s), zwei gleichzeitige Anfragen mit verschiedenen Parametern (beide nach rund 2 Minuten fertig).
+
+Korrektur in `local-models.mjs`: `forward` überwacht jede Anfrage. Kommt `stallMs` lang kein Byte (MLX 3 Minuten, es sendet beim Einlesen `: keepalive`; GGUF 15 Minuten, llama.cpp schweigt beim Einlesen), bricht das Gateway die Anfrage ab (503 bzw. Verbindungsabbruch mitten im Stream) und `restartEngine` startet die Engine mit gleichem Port und Schlüssel neu. Anfragen während des Neustarts warten darauf. `spawnEngine` schreibt die Ausgabe zusätzlich nach `local-models/engine.log` (ab 8 MB rotiert).
+
+### Nachgewiesen
+
+- `test/engine-watchdog.test.mjs`: Fake-Engine hinter dem echten `LocalModels.start` (GGUF-Pfad), die beim ersten Start nach dem Kopf verstummt. Die Anfrage scheitert nach rund 1,5 s, die Engine startet einmal neu, die nächste Anfrage liefert „wieder da“, `engine.log` enthält beide Starts. Gegenprobe ohne Wächter: Der Test hängt bis zum Abbruch nach 60 s.
+- `npm test`: 77 von 77 bestanden.
+
+### Offen
+
+- Ob OMP die Wiederholung nach dem Abbruch mitten im Stream in jedem Fall selbst startet, ist nur aus dem Verhalten bei „stream stalled“ abgeleitet, nicht mit dem Wächter in der App beobachtet.
+- Ursache des Hängers in mlx-lm: beim nächsten Auftreten `engine.log` lesen.
+
+## 0.6.1 – Werkzeugaufruf mit kaputtem JSON bricht die Antwort ab · 04.12.2026
+
+Nach „mach weiter“ um 08:35 (Qwen 3.8 27B Uncensored, MLX, mlx-lm 0.31.3, 128k) endete jede Antwort mit „OpenAI completions stream closed before a finish_reason was received“. `engine.log` zeigt die Ursache: Qwen ruft das Aufgabenlisten-Werkzeug mit einem Array-Parameter auf, der eine `}` zu viel enthält. `mlx_lm/tool_parsers/qwen3_coder.py` versucht `json.loads`, dann `ast.literal_eval`; der `SyntaxError` daraus fängt `ToolCallFormatter` in `server.py` nicht ab (nur `ValueError` und `JSONDecodeError`), der Request-Thread stirbt, der Stream endet ohne `finish_reason`. OMP wiederholte dreimal, jedes Mal mit identischem Fehler an derselben Stelle (Zeichen 556), weil der Prompt vollständig im Cache lag und das Modell dieselbe Ausgabe erzeugte.
+
+Korrektur in `local-models.mjs`: MLX startet nicht mehr per `-m mlx_lm.server`, sondern über das Startskript `pi-desk-mlx-server.py` (`mlxLauncherSource`, beim Modellstart nach `local-models/` geschrieben). Es ersetzt `qwen3_coder._convert_param_value` durch eine Variante, die einen unlesbaren Parameter als Text weitergibt, und lässt `ToolCallFormatter` jeden anderen Parserfehler wie `ValueError` behandeln (Aufruf verworfen, Stream läuft weiter). OMP prüft die Argumente gegen das Werkzeugschema und meldet dem Modell den Fehler.
+
+### Nachgewiesen
+
+- `test/mlx-launcher.test.mjs` gegen die installierte mlx-lm-Umgebung: Der Originalparser wirft bei der nachgebauten Eingabe `SyntaxError`, mit Startskript bleibt der Aufruf erhalten (`count` als Zahl, `phases` als Text); ein Parser, der `SyntaxError` wirft, führt zu einer leeren Aufrufliste statt zu einem Absturz.
+- Startskript mit `--help` gestartet: argparse meldet `mlx_lm.server`, der Import der gepatchten Module klappt.
+- `npm test`: 78 von 78 bestanden.
+
+### Offen
+
+- Echter Lauf mit Qwen über das Startskript; danach in `engine.log` nach „Pi Desk: Werkzeugparameter“ suchen.
+- Nur der qwen3_coder-Parser gibt Parameter als Text weiter; andere Parser verwerfen den kaputten Aufruf.

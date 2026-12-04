@@ -163,11 +163,30 @@ private func toolIntent(_ result: ChatMessage, messages: [ChatMessage]) -> Strin
   return messages.lazy.reversed().flatMap(\.toolCalls).first { $0.id == result.toolCallID }?.intent ?? ""
 }
 
+/// Klappbereiche in der Chatliste melden sich hier, bevor sie ihre Höhe ändern. `ChatScroll` hält dann
+/// kurz den oberen Rand fest, damit der angeklickte Kopf stehen bleibt, statt nach oben wegzuspringen.
+private struct ChatWillToggleKey: EnvironmentKey {
+  static let defaultValue: @MainActor () -> Void = {}
+}
+extension EnvironmentValues {
+  var chatWillToggle: @MainActor () -> Void {
+    get { self[ChatWillToggleKey.self] }
+    set { self[ChatWillToggleKey.self] = newValue }
+  }
+}
+private func announcing(_ value: Binding<Bool>, _ announce: @escaping @MainActor () -> Void)
+  -> Binding<Bool>
+{
+  // SwiftUI setzt Bindings von Bedienelementen auf dem Haupt-Thread.
+  Binding(get: { value.wrappedValue }, set: { MainActor.assumeIsolated { announce() }; value.wrappedValue = $0 })
+}
+
 struct ModelThinking: View {
   let text: String
   @State private var expanded = false
+  @Environment(\.chatWillToggle) private var chatWillToggle
   var body: some View {
-    DisclosureGroup(isExpanded: $expanded) {
+    DisclosureGroup(isExpanded: announcing($expanded, chatWillToggle)) {
       ChatMarkdown(
         text: text, fontSize: 12, onOpenFile: { _ in },
         onRevealFile: { _ in }, onOpenURL: { _ in }
@@ -190,6 +209,7 @@ struct ToolActivityGroup: View {
   var onRevealFile: (String) -> Void = { _ in }
   var onOpenURL: (String) -> Void = { _ in }
   @State private var expanded = false
+  @Environment(\.chatWillToggle) private var chatWillToggle
   private var failed: Bool { messages.contains { $0.error } }
   private var summary: String {
     let counts = Dictionary(grouping: messages, by: { toolTitle($0.tool) }).mapValues(\.count)
@@ -198,7 +218,7 @@ struct ToolActivityGroup: View {
     }.joined(separator: " · ")
   }
   var body: some View {
-    DisclosureGroup(isExpanded: $expanded) {
+    DisclosureGroup(isExpanded: announcing($expanded, chatWillToggle)) {
       VStack(alignment: .leading, spacing: 13) {
         ForEach(messages) { message in
           VStack(alignment: .leading, spacing: 5) {
@@ -243,6 +263,15 @@ struct WorkingStatus: View {
   let waiting: Bool
   let reduceMotion: Bool
   @State private var expanded = true
+  static let visibleTools = 3
+  /// Nur das Ende setzen: Der Bereich zeigt höchstens 150 pt, ein vollständig gesetzter
+  /// langer Gedanke kostet bei jedem Update spürbar Zeit auf dem Haupt-Thread.
+  private var thinkingTail: String {
+    guard currentThinking.count > 2_000 else { return currentThinking }
+    let tail = currentThinking.suffix(2_000)
+    let start = tail.prefix(600).lastIndex(of: "\n") ?? tail.firstIndex(of: " ")
+    return start.map { String(tail[tail.index(after: $0)...]) } ?? String(tail)
+  }
   var body: some View {
     DisclosureGroup(isExpanded: $expanded) {
       VStack(alignment: .leading, spacing: 10) {
@@ -252,13 +281,31 @@ struct WorkingStatus: View {
         if !currentThinking.isEmpty {
           VStack(alignment: .leading, spacing: 4) {
             Text("Aktueller Gedanke").font(.caption2).foregroundStyle(.tertiary)
+            // Begrenzte Höhe, neuester Text unten: Ungekürzt wächst der Gedanke über die
+            // Fensterhöhe hinaus, die Mindestgröße der Spalte ändert sich bei jedem Delta
+            // und AppKit bricht mit einer Update-Constraints-Endlosschleife ab (lange
+            // GLM-Gedanken). Vollständig steht er danach unter „Gedanken des Modells“.
             ChatMarkdown(
-              text: currentThinking, fontSize: 11, onOpenFile: { _ in },
+              text: thinkingTail, fontSize: 11, onOpenFile: { _ in },
               onRevealFile: { _ in }, onOpenURL: { _ in }
-            ).foregroundStyle(.secondary)
+            )
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxHeight: 150, alignment: .bottom)
+            .clipped()
+            .fixedSize(horizontal: false, vertical: true)
           }
         }
-        ForEach(tools) { message in
+        // Nur die letzten Schritte: Der Bereich liegt außerhalb der scrollbaren Chatliste. Mit allen
+        // Schritten eines langen Laufs (z. B. 95 Downloads) wurde er höher als das Fenster, die
+        // Chatliste schrumpfte auf null und das Eingabefeld rutschte unter den Fensterrand.
+        if tools.count > Self.visibleTools {
+          let hidden = tools.count - Self.visibleTools
+          Text("\(hidden) \(hidden == 1 ? "früherer Schritt" : "frühere Schritte") · nach Abschluss im Chat")
+            .font(.caption2).foregroundStyle(.tertiary)
+        }
+        ForEach(tools.suffix(Self.visibleTools)) { message in
           VStack(alignment: .leading, spacing: 3) {
             Label(
               toolTitle(message.tool),
@@ -267,6 +314,7 @@ struct WorkingStatus: View {
             let intent = toolIntent(message, messages: allMessages)
             if !intent.isEmpty {
               Text(intent).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 20)
+                .lineLimit(1)
             }
           }
         }
@@ -643,23 +691,16 @@ struct UIRequest: Identifiable {
       streamTask = Task { await stream() }
     } catch { self.error = error.localizedDescription }
   }
+  private lazy var inbox = EventInbox { [weak self] batch in
+    for event in batch { self?.handle(event) }
+  }
   private func stream() async {
     while !Task.isCancelled {
       do {
         var r = try request("events")
         r.timeoutInterval = 86400
-        let (bytes, response) = try await network.bytes(for: r)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-          throw URLError(.badServerResponse)
-        }
-        connected = true
-        for try await line in bytes.lines {
-          if Task.isCancelled { return }
-          if line.hasPrefix("data: "), let d = String(line.dropFirst(6)).data(using: .utf8),
-            let event = (try? JSONSerialization.jsonObject(with: d)) as? Object
-          {
-            handle(event)
-          }
+        try await Self.readEvents(network, r, into: inbox) { [weak self] in
+          self?.connected = true
         }
       } catch {
         if Task.isCancelled { return }
@@ -667,8 +708,53 @@ struct UIRequest: Identifiable {
       }
       if Task.isCancelled { return }
       try? await Task.sleep(for: .seconds(2))
-      if let id = selected { await select(id) }
+      if let id = selected { await resync(id) }
     }
+  }
+  /// Liest und dekodiert den Ereignisstrom abseits des Haupt-Threads, damit die Leitung
+  /// zum Host auch während des Renderns geleert wird.
+  nonisolated private static func readEvents(
+    _ session: URLSession, _ request: URLRequest, into inbox: EventInbox,
+    onOpen: @escaping @MainActor () -> Void
+  ) async throws {
+    let (bytes, response) = try await session.bytes(for: request)
+    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+      throw URLError(.badServerResponse)
+    }
+    await onOpen()
+    for try await line in bytes.lines {
+      if Task.isCancelled { return }
+      if line.hasPrefix("data: "), let d = String(line.dropFirst(6)).data(using: .utf8),
+        let event = (try? JSONSerialization.jsonObject(with: d)) as? Object
+      {
+        inbox.add(event)
+      }
+    }
+  }
+  /// Nach einem Wiederverbinden: Stand neu laden, ohne den Chat vorher zu leeren.
+  /// So bleiben Scrollposition, Entwurf und aufgeklappte Bereiche erhalten.
+  private func resync(_ id: String) async {
+    guard selected == id else { return }
+    do {
+      let s = try await api("session?taskId=" + id)
+      guard selected == id else { return }
+      rawMessages = objects(s, "messages")
+      rawMessageIDs = [:]
+      updateMessages()
+      pending = objects(s, "pending").map(UIRequest.init)
+      queue = objects(s, "queue").map(QueuedMessage.init)
+      petActivity.requests[id] = Set(pending.filter { $0.method != "open_url" }.map { $0.id })
+      let running = s["busy"] as? Bool ?? false
+      if running != busy {
+        busy = running
+        workStartedAt = running ? Date() : nil
+      }
+      let level = string(s, "thinkingLevel")
+      if !level.isEmpty { thinkingLevel = level }
+      applyRuntime(s)
+      error = string(s, "error")
+      try await refresh()
+    } catch { self.error = error.localizedDescription }
   }
   private func apply(_ o: Object) {
     projects = objects(o, "projects").map(Project.init)
@@ -2045,12 +2131,72 @@ struct MainView: View {
       .frame(minWidth: 780, minHeight: 580)
   }
 }
+/// Chatliste ab macOS 15. Früher `.defaultScrollAnchor(.bottom)` für alle Rollen: Jede Höhenänderung hielt
+/// den unteren Rand fest. Aufklappen schob den angeklickten Kopf nach oben aus dem Blick, Zuklappen ließ die
+/// Liste springen, und neuer Text zog die Ansicht auch dann ans Ende, wenn man weiter oben las.
+/// Jetzt bleibt bei Größenänderungen der obere Rand stehen. Ans Ende gescrollt wird ausdrücklich, und nur,
+/// wenn man vor der Änderung schon unten war und seitdem nichts aufgeklappt hat.
+@available(macOS 15.0, *)
+private struct FollowingScroll<Content: View>: View {
+  @ViewBuilder var content: () -> Content
+  @State private var position = ScrollPosition(edge: .bottom)
+  @State private var following = true
+  @State private var holding = false
+  @State private var userScrolling = false
+  @State private var release: Task<Void, Never>?
+  private struct Geometry: Equatable {
+    var bottom: CGFloat, container: CGFloat, content: CGFloat
+    var atBottom: Bool { bottom >= content - 40 }
+    init(_ g: ScrollGeometry) {
+      bottom = g.visibleRect.maxY
+      container = g.containerSize.height
+      content = g.contentSize.height
+    }
+  }
+  var body: some View {
+    ScrollView { content() }
+      .scrollPosition($position)
+      .defaultScrollAnchor(.bottom, for: .initialOffset)
+      .onScrollGeometryChange(for: Geometry.self) { Geometry($0) } action: { old, new in
+        // Nur Scrollen durch die Person entscheidet über das Mitlaufen. Zwischenstände des
+        // programmatischen Scrollens ans Ende dürfen es nicht abschalten.
+        if userScrolling {
+          following = new.atBottom
+        } else if !holding, following, old.content != new.content || old.container != new.container {
+          position.scrollTo(edge: .bottom)
+        }
+      }
+      .onScrollPhaseChange { _, phase, context in
+        switch phase {
+        case .interacting, .decelerating, .tracking:
+          userScrolling = true
+        case .idle:
+          if userScrolling { following = Geometry(context.geometry).atBottom }
+          userScrolling = false
+        default:
+          break
+        }
+      }
+      .environment(\.chatWillToggle) {
+        // Wer klappt, liest: Mitlaufen endet, bis man selbst wieder ans Ende scrollt. Während der
+        // Klapp-Animation zählt die Zwischengeometrie nicht.
+        following = false
+        holding = true
+        release?.cancel()
+        release = Task { @MainActor in
+          try? await Task.sleep(for: .milliseconds(700))
+          if !Task.isCancelled { holding = false }
+        }
+      }
+  }
+}
+
 private struct ChatScroll<Content: View>: View {
   let follow: String
   @ViewBuilder var content: () -> Content
   var body: some View {
     if #available(macOS 15.0, *) {
-      ScrollView { content() }.defaultScrollAnchor(.bottom)
+      FollowingScroll(content: content)
     } else {
       ScrollViewReader { proxy in
         ScrollView { content() }
@@ -2087,7 +2233,8 @@ struct ChatView: View {
     }.map(\.element.thinking).filter { !$0.isEmpty }.last ?? ""
   }
   var body: some View {
-    VStack(spacing: 0) {
+    let runningToolIDs = desk.busy ? Set(currentTurnTools.map(\.id)) : []
+    return VStack(spacing: 0) {
       ChatScroll(follow: desk.messages.last.map { "\($0.id):\($0.text.count)" } ?? "") {
           VStack(alignment: .leading, spacing: 28) {
             if let task = desk.task {
@@ -2126,7 +2273,7 @@ struct ChatView: View {
                 if let m = group.messages.first {
                   if m.role == "user", !m.text.isEmpty {
                     UserMessage(message: m, fontSize: chatFontSize, desk: desk)
-                  } else if m.role == "toolResult" && !(desk.busy && currentTurnTools.contains(where: { $0.id == m.id })) {
+                  } else if m.role == "toolResult" && !runningToolIDs.contains(m.id) {
                     ToolActivityGroup(
                       messages: group.messages, allMessages: desk.messages,
                       onOpenFile: desk.openFile, onRevealFile: desk.revealFile,
